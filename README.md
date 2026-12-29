@@ -107,6 +107,7 @@ The audit CSV includes parser status, source dates, FX lookup details, parsed qu
 - `--cgt-symbol` is required, must be an uppercase one-word identifier, and is emitted only when the statement contains exactly one unique fund.
 - Gross release values and withdrawal gross proceeds must match quantity multiplied by USD unit price within `$0.01`.
 - Holdings Activity releases and sales are independently matched to the detailed release and withdrawal sections; the RSU Activity ledger is also matched so zero-net releases cannot disappear silently.
+- In PDF reports, release labels and negative quantities flag potential RSU movements even with unfamiliar grant names. The audit counts complete, wrapped `Cancel due to performance factor` entries separately from releases. Unrecognized movements block CGT-ready output.
 - Missing, duplicate, or malformed holding snapshots; negative running holdings; and closing-balance mismatches block CGT-ready output.
 - Unknown Activity rows, missing or extra detail sections, duplicate release IDs, date/quantity mismatches, and FX failures also block CGT-ready output.
 - A non-zero opening holding also blocks CGT-ready output because its original acquisition dates and historic GBP costs are not present in the extracted transactions.

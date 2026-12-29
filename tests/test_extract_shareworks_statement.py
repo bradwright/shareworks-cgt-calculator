@@ -43,6 +43,14 @@ $-15.00 USD$10.00 USD-1.500000 EmployeeSale03-Jan-2024
 $0.00 USD$0.00 USD$10.00 USD0$0.00 USD Closing Value04-Jan-2024
 """
 
+PDF_PERFORMANCE_CANCELLATION = """    -3.000000  -3.0000002024-1-EXAMPLE-
+RSU
+Cancel due to
+performance
+factor
+01-Jan-2024
+"""
+
 PDF_RELEASE_TEXT = """
 Share Units - Release (REL1)
 02-May-2024 Settlement Date:
@@ -439,6 +447,37 @@ class ActivityReconciliationTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "ok")
 
+    def test_pdf_performance_cancellation_is_audited_separately_from_releases(self) -> None:
+        text = PDF_ACTIVITY_TEXT.replace(
+            "VestedOutstandingGrant NameActivityDate\n",
+            "VestedOutstandingGrant NameActivityDate\n" + PDF_PERFORMANCE_CANCELLATION,
+        )
+        report = self.activity_metadata(text)
+        events = extractor.decode_activity_events(report, "rsu_activity")
+        result = extractor.build_activity_reconciliation(report, [release_audit(), withdrawal_audit()])
+
+        self.assertEqual(report["rsu_activity_candidate_count"], "2")
+        self.assertEqual([event["type"] for event in events], ["Cancellation", "Release"])
+        self.assertEqual(events[0]["quantity"], "3")
+        self.assertEqual(events[0]["date"], "2024-01-01")
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("RSU cancellations=1", result["notes"])
+        self.assertIn("RSU releases=1", result["notes"])
+
+    def test_pdf_unrecognized_cancellation_cannot_hide_a_movement(self) -> None:
+        for broken in [
+            PDF_PERFORMANCE_CANCELLATION.replace("performance", "other"),
+            PDF_PERFORMANCE_CANCELLATION.replace("-3.000000", "-2.000000", 1),
+            PDF_PERFORMANCE_CANCELLATION.replace("01-Jan-2024", "31-Feb-2024"),
+            PDF_PERFORMANCE_CANCELLATION.replace("factor", "factor Release (REL2)"),
+            PDF_PERFORMANCE_CANCELLATION.removesuffix("01-Jan-2024\n"),
+        ]:
+            with self.subTest(row=broken):
+                text = PDF_ACTIVITY_TEXT.replace("0.000000 Ending", broken + "0.000000 Ending")
+                report = self.activity_metadata(text)
+                self.assertIn("unparseable", report["rsu_activity_status"])
+                self.assertEqual(extractor.decode_activity_events(report, "rsu_activity")[0]["id"], "REL1")
+
     def test_pdf_malformed_wrapped_releases_are_still_blocking(self) -> None:
         wrapped_text = PDF_ACTIVITY_TEXT.replace(
             "2024-1-QEG-RSURelease", "2024-1-Acq-EP-\nRSU\nRelease"
@@ -498,6 +537,22 @@ class ActivityReconciliationTests(unittest.TestCase):
 
         self.assertEqual(result["rsu_activity_candidate_count"], "1")
         self.assertIn("unparseable", result["rsu_activity_status"])
+
+    def test_pdf_adjacent_negative_quantity_blocks_unknown_grant_without_release_label(self) -> None:
+        text = PDF_ACTIVITY_TEXT.replace(
+            "-2.000000 -2.000000-2.000000 -2.0000002024-1-QEG-RSURelease\n(REL1)",
+            "0.000000-2.000000New Hire RSUUnknown",
+        ).replace(
+            "$15.00 USD 1.500000 EmployeeRelease (REL1)02-Jan-2024\n"
+            "$-15.00 USD$10.00 USD-1.500000 EmployeeSale03-Jan-2024\n",
+            "",
+        )
+        report = self.activity_metadata(text)
+        result = extractor.build_activity_reconciliation(report, [])
+
+        self.assertEqual(report["rsu_activity_candidate_count"], "1")
+        self.assertIn("RSU Activity: unparseable", result["status"])
+        self.assertTrue(extractor.audit_status_is_failure(result["status"]))
 
     def test_offsetting_activity_still_requires_detail_sections(self) -> None:
         result = extractor.build_activity_reconciliation(self.activity_metadata(), [])

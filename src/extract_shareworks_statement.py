@@ -561,8 +561,35 @@ def parse_pdf_holding_activity(text: str) -> dict[str, str]:
     )
 
 
+def parse_pdf_rsu_cancellation(block: list[str], index: int) -> dict[str, str] | None:
+    """Recognize only the complete wrapped performance-factor cancellation."""
+    # Two matching negative columns precede the grant. The second quantity
+    # may run straight into the year, so match it against the first one.
+    if block[index + 1 : index + 5] != ["RSU", "Cancel due to", "performance", "factor"]:
+        return None
+    if index + 5 >= len(block) or not re.fullmatch(DATE_RE, block[index + 5]):
+        return None
+    match = re.fullmatch(
+        r"(?P<quantity>-(?:\d+|\d{1,3}(?:,\d{3})+)\.\d{6})\s+(?P=quantity)\s*"
+        r"\d{4}-[A-Za-z0-9-]+-",
+        block[index],
+    )
+    if not match or parse_decimal(match.group("quantity")) >= 0:
+        return None
+    try:
+        date = parse_short_date(block[index + 5])
+    except ValueError:
+        return None
+    return {
+        "type": "Cancellation",
+        "id": "",
+        "date": date,
+        "quantity": fmt_decimal(parse_decimal(match.group("quantity")).copy_abs()),
+    }
+
+
 def parse_pdf_rsu_activity(text: str) -> dict[str, str]:
-    """Parse release triplets from the independent RSU Activity ledger."""
+    """Parse releases and recognized cancellations from the RSU Activity ledger."""
     lines = text.splitlines()
     heading_indexes = [
         index for index, line in enumerate(lines) if "Share Units (RSU) - Activity" in line
@@ -587,27 +614,24 @@ def parse_pdf_rsu_activity(text: str) -> dict[str, str]:
             [],
         )
 
-    block = lines[heading_indexes[0] + 1 : ending_indexes[0]]
+    block = [line.strip() for line in lines[heading_indexes[0] + 1 : ending_indexes[0]]]
     candidate_indexes: list[int] = []
     grant_pattern = re.compile(r"\d{4}-[A-Za-z0-9-]+-RSU")
-    for index, raw_line in enumerate(block):
-        line = raw_line.strip()
+    # PDF text can join quantity columns (0.000000-2.000000). Requiring a
+    # decimal after an embedded minus avoids treating 2024-1-QEG as a movement.
+    negative_quantity = re.compile(r"(?:^|\s)-\d|(?<=\d)-\d[\d,]*\.\d+")
+    for index, line in enumerate(block):
         # The supported wrapped layout is parsed from its Release line below.
         # Count that record once rather than also flagging its quantity line.
-        if (
-            index + 2 < len(block)
-            and block[index + 1].strip() == "RSU"
-            and block[index + 2].strip() == "Release"
-        ):
+        if block[index + 1 : index + 3] == ["RSU", "Release"]:
             continue
         # Detect movements more broadly than we parse them. An unfamiliar grant
         # name or inline release ID must fail validation, not look like no activity.
-        # A minus sign within a grant name (e.g. 2024-1-QEG-RSU) is not a quantity.
-        has_negative_quantity = re.search(r"(?:^|\s)-\d", line) is not None
-        # Preserve detection of adjacent signed quantities in the known layout.
+        has_negative_quantity = negative_quantity.search(line) is not None
+        # A known grant boundary also disambiguates adjacent integer quantities.
         grant_match = grant_pattern.search(line)
-        if grant_match:
-            has_negative_quantity |= any(
+        if grant_match and not has_negative_quantity:
+            has_negative_quantity = any(
                 parse_decimal(value) < 0
                 for value in re.findall(NUMBER_RE, line[: grant_match.start()])
             )
@@ -619,19 +643,23 @@ def parse_pdf_rsu_activity(text: str) -> dict[str, str]:
         rf"^(?P<values>.*?)(?P<grant>\d{{4}}-[A-Za-z0-9-]+-RSU)Release\s*$"
     )
     for index in candidate_indexes:
-        release_text = block[index].strip()
+        cancellation = parse_pdf_rsu_cancellation(block, index)
+        if cancellation:
+            events.append(cancellation)
+            continue
+        release_text = block[index]
         # Long grant names can wrap before RSU, with Release on its own line.
         # Join only this adjacent layout, never scan back across other records.
-        if release_text == "Release" and index >= 2 and block[index - 1].strip() == "RSU":
-            release_text = block[index - 2].strip() + "RSURelease"
+        if release_text == "Release" and index >= 2 and block[index - 1] == "RSU":
+            release_text = block[index - 2] + "RSURelease"
         release_match = release_pattern.fullmatch(release_text)
         id_match = (
-            re.fullmatch(r"\(([^)]+)\)\s*", block[index + 1].strip())
+            re.fullmatch(r"\(([^)]+)\)", block[index + 1])
             if index + 1 < len(block)
             else None
         )
         date_match = (
-            re.fullmatch(DATE_RE, block[index + 2].strip())
+            re.fullmatch(DATE_RE, block[index + 2])
             if index + 2 < len(block)
             else None
         )
@@ -644,7 +672,7 @@ def parse_pdf_rsu_activity(text: str) -> dict[str, str]:
             or signed_quantity is None
             or signed_quantity >= 0
         ):
-            malformed.append(block[index].strip()[:160])
+            malformed.append(block[index][:160])
             continue
         events.append(
             {
@@ -658,7 +686,7 @@ def parse_pdf_rsu_activity(text: str) -> dict[str, str]:
     status = "ok"
     if malformed:
         status = (
-            f"unparseable: {len(malformed)} malformed RSU Activity release row(s): "
+            f"unparseable: {len(malformed)} malformed RSU Activity row(s): "
             + " | ".join(malformed[:3])
         )
     return activity_metadata("rsu_activity", status, len(candidate_indexes), events)
@@ -1061,6 +1089,7 @@ def build_activity_reconciliation(
     holding_releases = [event for event in holding_events if event.get("type") == "Release"]
     holding_sales = [event for event in holding_events if event.get("type") == "Sale"]
     rsu_releases = [event for event in rsu_events if event.get("type") == "Release"]
+    rsu_cancellations = sum(event.get("type") == "Cancellation" for event in rsu_events)
     detail_releases = [
         entry for entry in detail_audit if entry.get("source_type") == "Release section"
     ]
@@ -1157,7 +1186,8 @@ def build_activity_reconciliation(
     status = "; ".join(problems) if problems else "ok"
     notes = (
         f"holdings releases={len(holding_releases)}; holdings sales={len(holding_sales)}; "
-        f"RSU releases={len(rsu_releases)}; detail releases={len(detail_releases)}; "
+        f"RSU releases={len(rsu_releases)}; RSU cancellations={rsu_cancellations}; "
+        f"detail releases={len(detail_releases)}; "
         f"detail withdrawals={len(detail_withdrawals)}"
     )
     return {
